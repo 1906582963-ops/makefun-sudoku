@@ -57,13 +57,14 @@ def search(candidates, pending, unresolved, dirty):
                 for cell in unit:
                     mask = candidates[cell]
                     required = unique & mask
-                    if required and required != mask:
+                    if required:
                         if required & (required - 1):
                             return None
-                        candidates[cell] = required
-                        dirty |= UNIT_BITS[cell]
-                        unresolved -= 1
-                        pending.append(cell)
+                        if required != mask:
+                            candidates[cell] = required
+                            dirty |= UNIT_BITS[cell]
+                            unresolved -= 1
+                            pending.append(cell)
         if not pending:
             break
 
