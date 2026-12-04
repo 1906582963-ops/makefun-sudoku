@@ -18,8 +18,9 @@ python tests/check_public.py <kit-directory> --runs 5
 ```
 
 The checker starts a fresh Python process for each run with standard input
-closed. It compares the complete output bytes with the kit's references and
-reports median wall and CPU times and the maximum wall time for each batch.
-Local CPU values include startup and can have coarse resolution on Windows.
+closed. It checks the SHA-256 digest and compares the complete output bytes
+with the kit's references. It reports median wall and CPU times and the
+maximum wall time for each batch. The CPU timer runs inside the child process
+and is read immediately after the solver returns.
 
 Distributed under the MIT License.

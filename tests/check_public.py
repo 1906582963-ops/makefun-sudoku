@@ -1,6 +1,7 @@
 """Check public make.fun answers and time fresh Python 3.13 processes."""
 
 import argparse
+from hashlib import sha256
 import os
 from pathlib import Path
 from statistics import median
@@ -10,27 +11,20 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 
-if os.name == "nt":
-    import ctypes
-    from ctypes import wintypes
+TIMED_SOLVER = """
+import os
+import runpy
+import sys
+from time import process_time
 
-    get_process_times = ctypes.WinDLL("kernel32", use_last_error=True).GetProcessTimes
-    get_process_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    get_process_times.restype = wintypes.BOOL
-
-    def child_cpu_ms(process, before):
-        stamps = [wintypes.FILETIME() for _ in range(4)]
-        if not get_process_times(int(process._handle), *(ctypes.byref(t) for t in stamps)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        kernel, user = stamps[2:]
-        total = sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in (kernel, user))
-        return total / 10_000
-else:
-    import resource
-
-    def child_cpu_ms(process, before):
-        after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return 1000 * (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime)
+solver, timing_path = sys.argv[1:]
+sys.argv[:] = [solver]
+sys.path[0] = os.path.dirname(solver)
+runpy.run_path(solver, run_name="__main__")
+cpu_ms = process_time() * 1000
+with open(timing_path, "w", encoding="ascii") as timing:
+    timing.write(str(cpu_ms))
+"""
 
 
 LIMITS_MS = {
@@ -41,26 +35,22 @@ LIMITS_MS = {
 }
 
 
-def run_batch(solver, env, timeout):
-    before = None if os.name == "nt" else resource.getrusage(resource.RUSAGE_CHILDREN)
+def run_batch(solver, timing_path, env, timeout):
     start = perf_counter()
-    with subprocess.Popen(
-        [sys.executable, str(solver)],
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", TIMED_SOLVER, str(solver), str(timing_path)],
         env=env,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            raise
-        wall_ms = (perf_counter() - start) * 1000
-        cpu_ms = child_cpu_ms(process, before)
-    if process.returncode or stdout or stderr:
-        raise RuntimeError(f"exit {process.returncode}; stdout={stdout!r}; stderr={stderr!r}")
+        capture_output=True,
+        timeout=timeout,
+    )
+    wall_ms = (perf_counter() - start) * 1000
+    if result.returncode or result.stdout or result.stderr:
+        raise RuntimeError(
+            f"exit {result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}"
+        )
+    cpu_ms = float(timing_path.read_text(encoding="ascii"))
+    timing_path.unlink()
     return wall_ms, cpu_ms
 
 
@@ -78,6 +68,7 @@ def main():
     with TemporaryDirectory(prefix="makefun-sudoku-") as temp:
         input_dir = Path(temp) / "input"
         output_dir = Path(temp) / "output"
+        timing_path = Path(temp) / "cpu-ms.txt"
         input_dir.mkdir()
         output_dir.mkdir()
         env = os.environ | {
@@ -89,12 +80,17 @@ def main():
             case_output = output_dir / f"{case}.out"
             case_input.write_bytes((examples / "input" / case_input.name).read_bytes())
             reference = (examples / "reference" / case_output.name).read_bytes()
+            reference_digest = sha256(reference).hexdigest()
             timings = []
             for run in range(1, args.runs + 1):
-                timings.append(run_batch(solver, env, timeout=30))
+                timings.append(run_batch(solver, timing_path, env, timeout=30))
                 actual = case_output.read_bytes()
-                if actual != reference:
-                    raise ValueError(f"{case}, run {run}: output differs from reference bytes")
+                actual_digest = sha256(actual).hexdigest()
+                if actual_digest != reference_digest or actual != reference:
+                    raise ValueError(
+                        f"{case}, run {run}: output differs from reference bytes "
+                        f"(SHA-256 {actual_digest}, expected {reference_digest})"
+                    )
                 case_output.unlink()
             case_input.unlink()
             wall, cpu = zip(*timings)
