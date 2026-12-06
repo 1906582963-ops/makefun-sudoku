@@ -15,10 +15,21 @@ CELL_STARTS = STARTS & ~((1 << (CELL_OFFSET * WIDTH)) - 1)
 CELL_GUARDS = CELL_STARTS << GUARD_OFFSET
 CELL_SHIFT = CELL_OFFSET * WIDTH
 ANSWER_STARTS = CELL_STARTS >> CELL_SHIFT
-ANSWER_FOURTH = sum(15 << (30 + 40 * group) for group in range(20))
-ANSWER_BYTES = tuple(bytes(49 + ((byte >> shift) & 15) for byte in range(256)) for shift in (0, 2, 4))
+ANSWER_GUARDS = ANSWER_STARTS << GUARD_OFFSET
+EVEN_OPTIONS = sum(511 << (WIDTH * cell) for cell in range(0, 81, 2))
+ODD_OPTIONS = sum(511 << (WIDTH * cell) for cell in range(1, 81, 2))
+# The nine four-bit windows of this word uniquely label the nine choices.
+DIGIT_WORD = 0b000010011010
+DIGIT_NIBBLES = {(DIGIT_WORD >> (8 - digit)) & 15: 49 + digit for digit in range(9)}
+DIGIT_BYTES = bytes(DIGIT_NIBBLES.get(index, 0) for index in range(16))
+LOW_BYTES = DIGIT_BYTES * 16
+HIGH_BYTES = b"".join(bytes((digit,)) * 16 for digit in DIGIT_BYTES)
 BOX_CORNERS = sum(511 << (WIDTH * (9 * row + column)) for row in (0, 3, 6) for column in (0, 3, 6))
 UNIT_DIGITS = ((1 << (9 * WIDTH)) - 1) // ((1 << WIDTH) - 1)
+LINE_STARTS = STARTS ^ CELL_STARTS
+LINE_THIRDS = LINE_STARTS * 73
+BOX_THIRDS = sum(UNIT_DIGITS * 73 << (90 * line) for line in (0, 3, 6, 9, 12, 15))
+BOX_LINE_SPREAD = 1 | (1 << 90) | (1 << 180)
 
 
 def build_tables():
@@ -50,6 +61,27 @@ def build_tables():
             | ((7 * three_units) << (row_origin + major * band + minor * 3)),
         ))
 
+    # A row or column confined to one third of its length claims that digit
+    # in the box. Keep just the masks for the other two thirds of that box.
+    claim_masks = [0] * CELL_SHIFT
+    for line in range(18):
+        if line < 9:
+            cells, options = column_units[line]
+            boxes = range(line // 3, 9, 3)
+        else:
+            row = line - 9
+            cells, options = row_units[row]
+            boxes = range(row // 3 * 3, row // 3 * 3 + 3)
+        for third, box in enumerate(boxes):
+            box_cells, box_options = box_units[box]
+            others = box_cells & ~cells
+            unit_others = box_options & ~options
+            start = line * step + third * 3
+            claim_masks[start:start + step:WIDTH] = [
+                INITIAL ^ ((others << digit) | (unit_others << offset))
+                for digit, offset in enumerate(range(0, step, WIDTH))
+            ]
+
     moves = [None] * (243 * WIDTH)
     clues = []
     for cell in range(81):
@@ -67,46 +99,34 @@ def build_tables():
         column_cells, column_options = column_units[column]
         box_cells, box_options = box_units[box]
         peers_in_cells = row_cells | column_cells | box_cells
-        peers_in_units = row_options | column_options | box_options
-        same_cell = (start * 511) | (copies * UNIT_DIGITS)
-        cell_guard = start << GUARD_OFFSET
-        cell_clues = []
-        for digit in range(9):
-            offset = digit * WIDTH
-            conflicts = same_cell | (peers_in_cells << digit) | (peers_in_units << offset)
-            covered = cell_guard | (unit_guards << offset)
-            pending_allowed = INITIAL ^ (conflicts | covered)
-            allowed = pending_allowed | (1 << (cell_slot + digit))
-            entry = allowed, pending_allowed
-            cell_clues.append(allowed)
-            moves[cell_slot + digit] = entry
-            moves[column_slot + offset] = entry
-            moves[row_slot + offset] = entry
+        peers_in_units = row_options | column_options | box_options | unit_guards
+        same_cell = (start * 1023) | (copies * UNIT_DIGITS)
+        pending_masks = [
+            INITIAL ^ (same_cell | (peers_in_cells << digit) | (peers_in_units << offset))
+            for digit, offset in enumerate(range(0, step, WIDTH))
+        ]
+        cell_clues = [mask | (start << digit) for digit, mask in enumerate(pending_masks)]
+        entries = list(zip(cell_clues, pending_masks))
+        moves[cell_slot:cell_slot + 9] = entries
+        moves[column_slot:column_slot + step:WIDTH] = entries
+        moves[row_slot:row_slot + step:WIDTH] = entries
         clues.append(cell_clues)
-    return moves, clues
+    return moves, clues, claim_masks
 
 
-MOVES, CLUES = build_tables()
+MOVES, CLUES, CLAIM_MASKS = build_tables()
 
 
-def decode(state):
-    # Read each one-hot cell as a decimal nibble. Four ten-bit cells occupy
-    # five bytes. Shift the fourth nibble to keep it inside the last byte.
-    cells = state >> CELL_SHIFT
-    pairs = cells | (cells >> 1)
-    quads = pairs | (pairs >> 2)
-    odd = (cells >> 1) | (cells >> 3) | (cells >> 5) | (cells >> 7)
-    tens = (pairs >> 2) | (pairs >> 6)
-    values = (odd & ANSWER_STARTS) | ((tens & ANSWER_STARTS) << 1)
-    values |= (((quads >> 4) & ANSWER_STARTS) << 2) | (((cells >> 8) & ANSWER_STARTS) << 3)
-    fourth = values & ANSWER_FOURTH
-    packed = ((values ^ fourth) | (fourth << 2)).to_bytes(102, "little")
-    low, middle, high = ANSWER_BYTES
+def decode(cells):
+    # Each one-hot choice shifts the word by its digit index. Processing
+    # alternate cells separately keeps the shifted words from overlapping.
+    even = ((cells & EVEN_OPTIONS) * DIGIT_WORD).to_bytes(102, "little")
+    odd = (((cells & ODD_OPTIONS) >> 2) * DIGIT_WORD).to_bytes(101, "little")
     answer = bytearray(81)
-    answer[::4] = packed[::5].translate(low)
-    answer[1::4] = packed[1:100:5].translate(middle)
-    answer[2::4] = packed[2::5].translate(high)
-    answer[3::4] = packed[4::5].translate(low)
+    answer[::4] = even[1::5].translate(LOW_BYTES)
+    answer[1::4] = odd[2::5].translate(LOW_BYTES)
+    answer[2::4] = even[3::5].translate(HIGH_BYTES)
+    answer[3::4] = odd[4::5].translate(HIGH_BYTES)
     return bytes(answer)
 
 
@@ -118,16 +138,14 @@ def solve(puzzle):
     for byte, clues in zip(puzzle, CLUES):
         if byte != 48:
             state &= clues[byte - 49]
-    if (state & GUARDS).bit_count() != 3 * puzzle.count(48):
-        raise ValueError("Sudoku has no solution")
-    # Two clues in the same box can share a digit without sharing a guard.
-    # A removed clue has no surviving candidate in its completed cell.
-    completed = CELL_GUARDS & ~state
-    cell_options = state & (completed - (completed >> GUARD_OFFSET))
-    if cell_options.bit_count() != 81 - puzzle.count(48):
+    # Check all cells, including completed ones. Conflicting givens leave
+    # at least one of their cells with no surviving candidate.
+    initial_cells = (state >> CELL_SHIFT) | ANSWER_GUARDS
+    if (initial_cells - ANSWER_STARTS) & ANSWER_GUARDS != ANSWER_GUARDS:
         raise ValueError("Sudoku has no solution")
 
     pending = 0
+    root = True
     trail = []
     while True:
         while pending:
@@ -137,7 +155,7 @@ def solve(puzzle):
             state &= allowed
         active = state & GUARDS
         if not active:
-            return decode(state)
+            return decode(state >> CELL_SHIFT)
 
         # The guard keeps the decrement inside its domain. In a nonempty
         # domain, AND with the original removes exactly its lowest option.
@@ -155,9 +173,30 @@ def solve(puzzle):
                     across = cells | (cells >> WIDTH) | (cells >> (2 * WIDTH))
                     boxes = across | (across >> (9 * WIDTH)) | (across >> (18 * WIDTH))
                     if boxes & BOX_CORNERS == BOX_CORNERS:
-                        return decode(state)
+                        return decode(cells)
                 pending = state & (singles - (singles >> GUARD_OFFSET))
                 continue
+
+            first_guess = root
+            if root:
+                # The bits for the three thirds sit at offsets 0, 3 and 6.
+                # Their sum at each domain start fits in two bits.
+                thirds = (state | (state >> 1) | (state >> 2)) & LINE_THIRDS
+                counts = (thirds * 73) >> 6
+                confined = counts & ~(counts >> 1) & LINE_STARTS
+                claims = thirds & (confined * 73)
+                if claims:
+                    # Only apply claims that still have a candidate in
+                    # another third of the box.
+                    box_counts = thirds + (thirds >> 90) + (thirds >> 180)
+                    claims &= ((box_counts >> 1) & BOX_THIRDS) * BOX_LINE_SPREAD
+                    if claims:
+                        while claims:
+                            index = claims.bit_length() - 1
+                            claims ^= 1 << index
+                            state &= CLAIM_MASKS[index]
+                        continue
+                root = False
 
             # Peel one option per domain until a smallest domain empties.
             remaining &= second
@@ -167,18 +206,25 @@ def solve(puzzle):
                 if smallest:
                     break
                 remaining &= lower
-            domain = 1 << (smallest.bit_length() - 1)
-            options = state & (domain - (domain >> GUARD_OFFSET))
-            pending = 1 << (options.bit_length() - 1)
-            trail.append((state, options ^ pending))
+            slot = smallest.bit_length() - WIDTH
+            options = (state >> slot) & 511
+            choice = options.bit_length() - 1
+            if first_guess and options.bit_count() == 2:
+                alternate = (options & -options).bit_length() - 1
+                if (state & moves[slot + alternate][0]).bit_count() > (state & moves[slot + choice][0]).bit_count():
+                    choice = alternate
+            trail.append((state, slot, options ^ (1 << choice)))
+            state &= moves[slot + choice][0]
             continue
 
         if not trail:
             raise ValueError("Sudoku has no solution")
-        state, options = trail.pop()
-        pending = 1 << (options.bit_length() - 1)
-        if options != pending:
-            trail.append((state, options ^ pending))
+        state, slot, options = trail.pop()
+        choice = options.bit_length() - 1
+        alternatives = options ^ (1 << choice)
+        if alternatives:
+            trail.append((state, slot, alternatives))
+        state &= moves[slot + choice][0]
 
 
 def main():
